@@ -1,7 +1,10 @@
 cwlVersion: v1.2
+$namespaces:
+  cwltool: http://commonwl.org/cwltool#
 class: Workflow
 requirements:
   SubworkflowFeatureRequirement: {}
+  InlineJavascriptRequirement: {}
   EnvVarRequirement:
     envDef:
       QFW_SHARED_ROOT: /workspace/qfw-container-base
@@ -13,13 +16,17 @@ inputs:
   config: File
   sampler: File
   solver: File
+  iterations: int
+  fake_walkers:
+    type: int
+    default: 0
 outputs:
   result:
-    type: File
+    type: File?
     outputSource: iteration/next_state
 steps:
   prepare:
-    run: tools.cwl#prepare
+    run: prepare.cwl
     in:
       fcidump: fcidump
       config: config
@@ -33,5 +40,17 @@ steps:
       state: prepare/state
       sampler: sampler
       solver: solver
+      fake_walkers: fake_walkers
+      iterations: iterations
+      completed_iterations:
+        default: 0
     out:
     - next_state
+    - iteration_number
+    requirements:
+      cwltool:Loop:
+        loopWhen: $(inputs.completed_iterations < inputs.iterations)
+        loop:
+          state: next_state
+          completed_iterations: iteration_number
+        outputMethod: last

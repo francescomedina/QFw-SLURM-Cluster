@@ -2,8 +2,12 @@
 
 A small closed-loop SQD workflow using StreamFlow 0.2.0rc3 and its native Slurm
 connector. The default case is H2 in STO-3G: four qubits, four walkers, two
-iterations and 1024 shots per circuit. Sampling goes through QFw to NWQSim;
-configuration recovery and SBD diagonalization run on classical compute nodes.
+iterations and 1024 shots per circuit. Sampling goes through QFw: the first two
+walkers use fake IQM and the remaining walkers use NWQSim in each iteration.
+This mixed run checks execution. Fake IQM produces synthetic counts, so its
+energies are not a scientific validation. Set `fakeWalkers: 0` in `streamflow.yml`
+and rerun setup for an all-NWQSim calculation and comparison with PySCF.
+Configuration recovery and SBD diagonalization run on classical compute nodes.
 The H2 FCIDUMP is copied unchanged from the
 [upstream cluster recipe](https://github.com/qiskit-community/qcsc-prefect/blob/95385887afe0ee6e4c02598e4ab74909574315b7/algorithms/sbd/data/fcidump_H2_STO3G.txt).
 
@@ -35,12 +39,15 @@ for checking the workflow and comparing with an exact calculation.
 
 `setup-local.sh` copies the workflow into the shared `streamflow-sqd` directory
 and installs separate environments for the coordinator and scientific application.
+It installs Node.js on the Docker controller when needed for CWL expressions.
 It builds SBD from the pinned upstream source if needed and starts the NWQSim
-service plane. On ARM, it rebuilds ffsim if the wheel is incompatible with the CPU.
+service plane and fake IQM when configured. On ARM, it rebuilds ffsim if the wheel is incompatible with the CPU.
 The image's QFw environment is kept separate. Run setup once initially and again
 after editing workflow files or requirements.
 
-`run-local.sh` selects the input YAML, creates a separate run directory and
+`run-local.sh` ensures the local Directory, NWQSim, fake IQM and gateway services
+are running, including after a Docker restart. It selects the input YAML,
+creates a separate run directory and
 invokes `run.py` as the application user inside `slurmctld`, saving the execution
 log and reporting failures. These scripts are local helpers; StreamFlow's native
 Slurm connector submits the jobs. Setup is not part of every SQD iteration.
@@ -56,29 +63,45 @@ docker exec --user user-a slurmctld tail -f <run-directory>/streamflow.log
 has a separate configuration, database, working directory and output. Logs are
 written inside the container as the application user, including on Linux hosts.
 
+## Quantum backends
+
+`streamflow.yml` binds the `sample` step inside `evaluate` to `nqwsim`
+and the `sample` step inside `evaluate_fake` to `iqm`.
+Their `qfw.qpu` values specify NWQSim and fake IQM respectively.
+`fakeWalkers: 2` sends walkers 0 and 1 to `evaluate_fake`; the other walkers go
+to `evaluate`. Set it to zero for all NWQSim, or to the population size for all
+fake IQM. qfw-slurm controls quantum admission and reservation release.
+
 ## Workflow
 
 ```mermaid
 flowchart TD
     inputs["FCIDUMP and settings"] --> prepare["prepare<br/>Read integrals and initialize molecular data and walkers"]
     prepare --> propose["propose<br/>Build one candidate circuit per walker"]
-    propose --> sample["sample, CWL scatter<br/>One QFw sampling job per walker<br/>Circuits execute on NWQSim"]
-    sample --> solve["solve, CWL scatter<br/>Recover configurations and calculate each energy<br/>Two nodes and two MPI ranks per walker"]
-    solve --> select["select<br/>Gather energies and update walkers and carryover"]
+    propose -->|"Scatter by walker"| sample["evaluate · sample via NWQSim"]
+    propose -->|"Scatter by walker"| fake["evaluate_fake · sample via fake IQM"]
+    sample -->|"This walker's measurement counts"| solve["solve · recovery and SBD"]
+    fake -->|"This walker's measurement counts"| fake_solve["solve · recovery and SBD"]
+    solve --> select["select<br/>Gather all energies and update walkers and carryover"]
+    fake_solve --> select
     select --> next{"More iterations?"}
     next -->|Yes, updated state| propose
     next -->|No| result["Best energy and iteration history"]
 ```
 
-The feedback arrow shows the dependency between iterations. The coordinator
-expands the configured iteration count into a standard CWL 1.2 graph. Each
-iteration consumes the previous iteration's state. StreamFlow owns task execution,
-scatter and file movement.
+Each scatter runs one copy of `walker.cwl` per candidate. Its solver becomes
+eligible as soon as that walker's sampling job finishes. The `select` step
+waits for all solver results before updating the population.
+
+The feedback arrow is a CWL v1.2 loop using the `cwltool:Loop` extension.
+StreamFlow runs the same iteration step until the completed count reaches
+`iterations` from the settings. Each iteration consumes the previous iteration's
+state, and the last state is the workflow result.
 
 | Stage | Slurm allocation | Work |
 | --- | --- | --- |
 | Prepare, propose, select | One available node in `normal` | Molecular data, LUCJ circuits and differential-evolution updates |
-| Sample | One available node in `normal` per walker | One QFw client per walker; circuits execute through the NWQSim QPM |
+| Sample | One available node in `normal` per walker | One QFw client per walker; circuits execute through the selected QPM |
 | Solve | Two available nodes in `normal` per walker | SQD configuration recovery and SBD with one MPI rank per node |
 
 The local `normal` partition contains `c1` through `c8`. No stage has a fixed
@@ -131,9 +154,16 @@ running. The sampling template allows up to eight qubits and 4096 shots per
 circuit. The N2 example from upstream needs more qubits than this preset.
 Real hardware execution is not validated here.
 
-`streamflow.yml` contains the three Slurm services: account, partition,
-node placement, MPI task counts and time limits. Edit its
-`quantum.qfw` section to select the QPU and circuit bounds. The coordinator uses local
+`streamflow.yml` contains the Slurm services: account, partition,
+node placement, MPI task counts and time limits. The `nqwsim.qfw` section sets
+the circuit bounds, with matching options under `iqm.qfw`.
+`nqwsim` is the StreamFlow service name; its public QPU identifier remains `nwqsim`.
+The `iqm` service uses `fake-iqm-20q`, not an IQM hardware endpoint. The `sbd`
+service requests the two-node MPI allocation. `classical` is the shared Slurm
+profile for `prepare`, `propose` and `select`; it is not another workflow step.
+Slurm job names use `sqd-nqwsim`, `sqd-iqm` and `sqd-sbd`.
+`fakeWalkers` is a launcher setting, converted to a CWL input before validation.
+The coordinator uses local
 Slurm commands in `slurmctld`; no SSH deployment is needed for this testbed.
 Site paths in the scripts and templates must be adapted before a Janus deployment.
 
@@ -154,31 +184,36 @@ counts, SBD input/output and solver logs remain in the run's `work` directory.
 The declared CWL files and directories connect the stages. This local test uses
 a shared filesystem and does not validate transfers between separate sites.
 
-There are three CWL files: `workflow.cwl` is the iteration template,
-`iteration.cwl` connects one generation, and `tools.cwl` defines the five tools.
-`sqd.py` implements those tool entry points. `run.py` resolves inputs and renders
-the requested number of iterations; `run-local.sh` only launches it in Docker.
+`cwl/main.cwl` runs preparation and defines the loop. `cwl/iteration.cwl` connects
+the steps inside one iteration. The command-line tools in `cwl/` each stage
+and run the corresponding file from `cwl/scripts/`. The five scripts are
+`prepare.py`, `propose.py`, `sample.py`, `solve.py`, and `select_walkers.py`.
+The tools also stage `sqd_io.py`
+for JSON, CWL outputs and Slurm allocation metadata. Both sampling branches use
+`cwl/sample.cwl`.
+`run.py` resolves inputs, passes the iteration count to CWL, and prepares the Slurm
+configuration for the run.
 
 ## PySCF references
 
 Reference energies are local calculation results, stored alongside the inputs:
 
-- `data/h2.reference.json`: upstream H2/STO-3G at 0.74 Angstrom, FCI energy
+- `cwl/data/h2.reference.json`: upstream H2/STO-3G at 0.74 Angstrom, FCI energy
   -1.1372838344885006 Hartree.
-- `data/h4.reference.json`: the linear H4/STO-3G chain described above.
+- `cwl/data/h4.reference.json`: the linear H4/STO-3G chain described above.
 
 Each file records the molecular model, input checksum, PySCF version and total
 FCI energy, including the constant contribution in the FCIDUMP. FCI is exact
 within that orbital basis. It does not remove the error from choosing a small
 basis or an approximate molecular model.
 
-After a run, compare its best energy against PySCF using the same input:
+For an all-NWQSim run (`fakeWalkers: 0`), compare its best energy against PySCF using the same input:
 
 ```sh
 docker exec --user user-a --env OMP_NUM_THREADS=1 slurmctld \
   /workspace/qfw-container-base/streamflow-sqd/application/bin/python \
   /workspace/qfw-container-base/streamflow-sqd/reference.py \
-  /workspace/qfw-container-base/streamflow-sqd/data/h4.FCIDUMP \
+  /workspace/qfw-container-base/streamflow-sqd/cwl/data/h4.FCIDUMP \
   <run-directory>/output/state.json
 ```
 
@@ -250,7 +285,7 @@ the four-job window across stages, two-node SBD allocations, successful completi
 and quantum reservation release.
 Their logs remain under `streamflow-sqd/runs/parallel-*`. H2 submits 21 jobs,
 including eight quantum jobs and eight MPI solver jobs. H4 submits 37 jobs,
-including sixteen quantum jobs and sixteen MPI solver jobs. Both cases
-exercise the population and carryover feedback paths.
+including sixteen quantum jobs and sixteen MPI solver jobs. Both cases exercise
+the population and carryover feedback paths.
 The positive tests also check that every solver result records the settings
 used for that selected subspace.

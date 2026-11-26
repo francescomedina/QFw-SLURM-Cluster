@@ -96,7 +96,7 @@ path.write_text(yaml.safe_dump(config))
         self.assertNotEqual(returncode, 0, f"Failure was reported as success: {bundle}")
         self.assertFalse((run / "summary.json").exists())
         self.assertFalse(any((run / "output").rglob("workflow-results.json")))
-        jobs = re.findall(r"Scheduled job .* with job id (\d+)", log)
+        jobs = re.findall(r"Scheduled job /.* with job id (\d+)", log)
         if fault in ("submission", "prepare"):
             self.assertEqual(len(jobs), len(expected_stages), f"Unexpected downstream execution: {bundle}")
         if fault == "submission":

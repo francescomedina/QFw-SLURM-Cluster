@@ -19,6 +19,9 @@ if ! docker exec slurmctld test -f "${runtime}/run.py"; then
     echo 'Prepare the cluster first: ./streamflow/chemistry/setup-local.sh' >&2
     exit 2
 fi
+for target in directory nwqsim fake-iqm gateway; do
+    docker exec slurmctld qfw-site-services start --target "${target}" >/dev/null
+done
 login_home=$(docker exec slurmctld getent passwd "${app_user}" | cut -d: -f6)
 [[ ${login_home} == /workspace/home/* ]] || { echo 'User needs a shared home' >&2; exit 2; }
 container_run=${login_home}/chemistry-streamflow-${run_id}

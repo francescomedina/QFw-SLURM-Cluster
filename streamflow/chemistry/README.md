@@ -25,12 +25,14 @@ starts NWQSim and fake IQM services, copies the workflow and installs StreamFlow
 the shared copy does not exist. Run setup once initially and again after changing
 workflow files or requirements.
 
-`run-local.sh` starts one calculation using that installed copy. It creates a
+`run-local.sh` ensures the local QFw services are running, including after a
+Docker restart, and starts one calculation using the installed copy. It creates a
 separate run directory, invokes `run.py` as the application user inside
 `slurmctld`, saves the log and reports failures. These scripts are local helpers;
 StreamFlow's native Slurm connector submits the jobs.
 
-The launcher prints the run directory. It contains `streamflow.log`, the resolved
+A complete run uses 12 Slurm jobs: preparation, ten calculations
+and collection. The launcher prints the run directory. It contains `streamflow.log`, the resolved
 configuration, `summary.json` and the collected outputs. The summary lists each
 fragment's backend, Slurm job ID, compute node and QFw reservation.
 `workflow-results.json` contains the individual fragment results. `CHEMISTRY_RUN_ID` can give the run a recognisable directory name.
@@ -85,7 +87,8 @@ on `qfw-srun`.
 `cwl/workflow.cwl` defines dependencies and the monomer and dimer scatters.
 `streamflow.yml` binds each scatter to a Slurm service and defines all
 its resources: Slurm selects the application node from `partition: normal`,
-while `qfw.qpu` selects the public quantum resource. The runner derives the QFw provider from that selection;
+while `qfw.qpu` declares the public quantum resource. The runner derives the
+QFw provider from the bound service;
 there is no backend launcher option.
 
 | StreamFlow service | Public `--qpu` | QPM service | Application provider | Status |
@@ -102,10 +105,11 @@ The default bindings are:
   target: {deployment: slurm, service: chemistry-nwqsim, locations: 1}
 ```
 
-Both scatters use NWQSim by default. To test synthetic measurements, change
-`/monomers`, `/dimers` or both to `service: chemistry-fake-iqm`. Run setup and
-launch again after editing the bindings. To use IQM hardware,
-set `qfw.qpu: ornl-iqm-20q` on the selected service only after the site administrator has enabled the IQM QPM,
+Both scatters use NWQSim by default. To test fake IQM, change a binding's
+service to `chemistry-fake-iqm`. The bound service supplies the Slurm resources,
+QPU and circuit bounds. Run setup and launch again after editing the configuration.
+To use IQM hardware, set the bound service's `qfw.qpu` to `ornl-iqm-20q`
+only after the site administrator has enabled the IQM QPM,
 configured valid credentials and confirmed the endpoint, permissions and workload
 bounds. Setup does not start IQM or submit hardware jobs. The IQM resource's provider
 mapping and reservation validation are unit tested; hardware execution is not.
